@@ -48,15 +48,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # PAT so gh pr list works even if GITHUB_TOKEN lacks pull-requests:read.
+    env:
+      GH_TOKEN: ${{ secrets.GHA_SECRET_PAT }}
     outputs:
       ahead: ${{ steps.check.outputs.ahead }}
       open_pr: ${{ steps.check.outputs.open_pr }}
     steps:
     # Fail before prepare/sync so a missing PAT cannot leave a stranded sync tip.
     - name: Require GHA_SECRET_PAT
-      env:
-        GH_TOKEN: ${{ secrets.GHA_SECRET_PAT }}
       run: |
+        set -euo pipefail
         if [[ -z "$GH_TOKEN" ]]; then
           echo "::error::Repository Actions secret GHA_SECRET_PAT is not configured (or empty). Add a PAT with contents + pull-requests access so sync can open PRs that trigger pull_request CI. Without it, prepare/sync would push a merge branch and create-pr would fail."
           exit 1
@@ -69,10 +71,8 @@ jobs:
 
     - name: Check if source has new commits not in target
       id: check
-      env:
-        # PAT so gh pr list works even if GITHUB_TOKEN lacks pull-requests:read.
-        GH_TOKEN: ${{ secrets.GHA_SECRET_PAT }}
       run: |
+        set -euo pipefail
         echo "ahead=0" >> "$GITHUB_OUTPUT"
         echo "open_pr=false" >> "$GITHUB_OUTPUT"
 
@@ -127,7 +127,7 @@ jobs:
     - name: Reset sync branch from target
       id: reset
       run: |
-        set -e
+        set -euo pipefail
         BACKUP_REF="refs/sync-backup/${MERGE_BRANCH//\//-}"
         git fetch origin "$TARGET_BRANCH"
         git fetch origin "$MERGE_BRANCH" 2>/dev/null || true
@@ -172,7 +172,7 @@ jobs:
       env:
         PREVIOUS_TIP: ${{ needs.prepare.outputs.previous_tip }}
       run: |
-        set -e
+        set -euo pipefail
         BACKUP_REF="refs/sync-backup/${MERGE_BRANCH//\//-}"
         git fetch origin "+${BACKUP_REF}:${BACKUP_REF}"
         git push --force-with-lease origin "$PREVIOUS_TIP:refs/heads/$MERGE_BRANCH"
@@ -210,6 +210,7 @@ jobs:
     steps:
     - name: Require GHA_SECRET_PAT
       run: |
+        set -euo pipefail
         if [[ -z "$GH_TOKEN" ]]; then
           echo "::error::Repository Actions secret GHA_SECRET_PAT is not configured (or empty). Cannot open or refresh the sync PR."
           exit 1
@@ -223,6 +224,7 @@ jobs:
 
     - name: Open or reuse pull request
       run: |
+        set -euo pipefail
         BACKUP_REF="refs/sync-backup/${MERGE_BRANCH//\//-}"
         # Drop the prepare backup ref if present; sync pushed a new tip successfully.
         git push origin --delete "$BACKUP_REF" 2>/dev/null || true
