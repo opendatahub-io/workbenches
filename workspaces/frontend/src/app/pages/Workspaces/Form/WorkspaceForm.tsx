@@ -461,7 +461,7 @@ const WorkspaceForm: React.FC = () => {
 
     try {
       await submitFormData({ mode, data, api, namespace });
-      navigate('workspaces');
+      navigate(-1);
       notification.success(
         `Workspace '${data.properties.displayName || data.properties.name}' ${mode === 'create' ? 'created' : 'updated'} successfully`,
       );
