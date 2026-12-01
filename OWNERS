@@ -1,10 +1,7 @@
 labels:
   - area/v2
 approvers:
-  - andyatmiami
-  - caponetto
-  - harshad16
-  - jstourac
-  - paulovmr
-  - thaorell
-  - adrielparedes
+  - workbenches-approvers
+reviewers:
+  - workbenches-approvers
+  - workbenches-reviewers
