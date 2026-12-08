@@ -170,8 +170,9 @@ func TestUnusableProfileDoesNotBlockWorkspaceWithoutHTTPPort(t *testing.T) {
 	if err := fixture.Get(context.Background(), types.NamespacedName{Name: "jupyterlab"}, kind); err != nil {
 		t.Fatal(err)
 	}
-	for i := range kind.Spec.PodTemplate.Ports {
-		kind.Spec.PodTemplate.Ports[i].Protocol = "TCP"
+	kind.Spec.PodTemplate.Ports = nil
+	for i := range kind.Spec.PodTemplate.Options.ImageConfig.Values {
+		kind.Spec.PodTemplate.Options.ImageConfig.Values[i].Spec.Ports = nil
 	}
 	if err := fixture.Update(context.Background(), kind); err != nil {
 		t.Fatal(err)
