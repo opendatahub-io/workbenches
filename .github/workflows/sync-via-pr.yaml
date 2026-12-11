@@ -26,9 +26,10 @@ on:
         required: true
         type: string
     secrets:
-      GHA_SECRET_PAT:
-        description: "PAT used to open/refresh sync PRs so pull_request CI runs"
+      APP_PRIVATE_KEY:
+        description: "Private key of the GitHub App used to mint short-lived tokens for opening/refreshing sync PRs"
         required: true
+      # APP_CLIENT_ID comes from the repository/organization variable `vars.APP_CLIENT_ID`.
 
 # Serialize runs that share a merge branch so prepare/restore cannot race.
 concurrency:
@@ -48,21 +49,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # PAT so gh pr list works even if GITHUB_TOKEN lacks pull-requests:read.
-    env:
-      GH_TOKEN: ${{ secrets.GHA_SECRET_PAT }}
     outputs:
       ahead: ${{ steps.check.outputs.ahead }}
       open_pr: ${{ steps.check.outputs.open_pr }}
     steps:
-    # Fail before prepare/sync so a missing PAT cannot leave a stranded sync tip.
-    - name: Require GHA_SECRET_PAT
-      run: |
-        set -euo pipefail
-        if [[ -z "$GH_TOKEN" ]]; then
-          echo "::error::Repository Actions secret GHA_SECRET_PAT is not configured (or empty). Add a PAT with contents + pull-requests access so sync can open PRs that trigger pull_request CI. Without it, prepare/sync would push a merge branch and create-pr would fail."
-          exit 1
-        fi
+    # Fail before prepare/sync so a missing GitHub App cannot leave a stranded sync tip.
+    - name: Generate GitHub App token
+      id: app-token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ vars.APP_CLIENT_ID }}
+        private-key: ${{ secrets.APP_PRIVATE_KEY }}
+        # Read-only is enough here: this job only runs `gh pr list`.
+        permission-pull-requests: read
 
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,6 +70,9 @@ jobs:
 
     - name: Check if source has new commits not in target
       id: check
+      env:
+        # App token so gh pr list works even if GITHUB_TOKEN lacks pull-requests:read.
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
       run: |
         set -euo pipefail
         echo "ahead=0" >> "$GITHUB_OUTPUT"
@@ -118,6 +120,7 @@ jobs:
       contents: write
     outputs:
       previous_tip: ${{ steps.reset.outputs.previous_tip }}
+      prepared_tip: ${{ steps.reset.outputs.prepared_tip }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +144,8 @@ jobs:
           git push --force origin "$PREV:$BACKUP_REF"
         fi
         git checkout -B "$MERGE_BRANCH" "origin/$TARGET_BRANCH"
+        PREPARED=$(git rev-parse HEAD)
+        echo "prepared_tip=$PREPARED" >> "$GITHUB_OUTPUT"
         git push --force-with-lease origin "$MERGE_BRANCH"
 
   # ── 3. Merge source into the sync branch (shared logic) ──────────────────────
@@ -154,11 +159,18 @@ jobs:
       source: ${{ inputs.source }}
       target: ${{ inputs.merge_branch }}
 
-  # If sync skipped its push or failed after prepare, restore the tip prepare
-  # overwrote so we don't leave the merge branch identical to target.
+  # If sync skipped its push, failed, or was cancelled after prepare, restore the
+  # tip prepare overwrote so we don't leave the merge branch identical to target.
   restore:
     needs: [prepare, sync]
-    if: ${{ !cancelled() && needs.sync.outputs.pushed != 'true' && needs.prepare.outputs.previous_tip != '' }}
+    # always() so cancellation after prepare still restores; timeout bounds hangs
+    # that always()-gated jobs can otherwise leave waiting on source fetch.
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.sync.outputs.pushed != 'true' &&
+      needs.prepare.outputs.previous_tip != ''
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -171,11 +183,19 @@ jobs:
     - name: Restore previous sync branch tip
       env:
         PREVIOUS_TIP: ${{ needs.prepare.outputs.previous_tip }}
+        PREPARED_TIP: ${{ needs.prepare.outputs.prepared_tip }}
       run: |
         set -euo pipefail
         BACKUP_REF="refs/sync-backup/${MERGE_BRANCH//\//-}"
         git fetch origin "+${BACKUP_REF}:${BACKUP_REF}"
-        git push --force-with-lease origin "$PREVIOUS_TIP:refs/heads/$MERGE_BRANCH"
+        git fetch origin "$MERGE_BRANCH"
+        CURRENT=$(git rev-parse "origin/$MERGE_BRANCH")
+        if [[ "$CURRENT" != "$PREPARED_TIP" ]]; then
+          echo "Skipping restore: $MERGE_BRANCH moved to $CURRENT (expected prepared tip $PREPARED_TIP)."
+          exit 0
+        fi
+        # Lease against the SHA this run reset to, not the refreshed remote-tracking ref.
+        git push --force-with-lease="refs/heads/$MERGE_BRANCH:$PREPARED_TIP" origin "$PREVIOUS_TIP:refs/heads/$MERGE_BRANCH"
         git push origin --delete "$BACKUP_REF" 2>/dev/null || true
         echo "Restored $MERGE_BRANCH to $PREVIOUS_TIP (sync did not push a new tip)."
 
@@ -197,32 +217,31 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    # PAT authenticates gh/git; do not also grant GITHUB_TOKEN write.
+    # App token authenticates gh/git; do not also grant GITHUB_TOKEN write.
     permissions: {}
     env:
-      # PAT so PR open/update events trigger pull_request CI (GITHUB_TOKEN cannot).
-      GH_TOKEN: ${{ secrets.GHA_SECRET_PAT }}
       PR_TITLE: ${{ inputs.pr_title }}
       # Defined as an input/env so backticks are plain YAML characters, avoiding
       # heredoc-inside-run indentation issues that break YAML parsing.
       PR_BODY: ${{ inputs.pr_body }}
       OPEN_PR_ONLY: ${{ needs.check.outputs.open_pr }}
     steps:
-    - name: Require GHA_SECRET_PAT
-      run: |
-        set -euo pipefail
-        if [[ -z "$GH_TOKEN" ]]; then
-          echo "::error::Repository Actions secret GHA_SECRET_PAT is not configured (or empty). Cannot open or refresh the sync PR."
-          exit 1
-        fi
+    - name: Generate GitHub App token
+      id: app-token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ vars.APP_CLIENT_ID }}
+        private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
-        token: ${{ secrets.GHA_SECRET_PAT }}
+        token: ${{ steps.app-token.outputs.token }}
 
     - name: Open or reuse pull request
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
       run: |
         set -euo pipefail
         BACKUP_REF="refs/sync-backup/${MERGE_BRANCH//\//-}"
@@ -240,11 +259,11 @@ jobs:
 
         if [[ -n "$EXISTING" ]]; then
           # sync-branches pushed with GITHUB_TOKEN, which does not re-trigger CI on
-          # an existing PR. Push an empty commit with the PAT so checks re-run.
+          # an existing PR. Push an empty commit with the App token so checks re-run.
           # Skip the empty commit when we only came here to open a missing PR.
           if [[ "$OPEN_PR_ONLY" != "true" ]]; then
             git fetch origin "$MERGE_BRANCH"
-            git checkout "$MERGE_BRANCH"
+            git checkout -B "$MERGE_BRANCH" "origin/$MERGE_BRANCH"
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git commit --allow-empty -m "chore: trigger CI for sync PR"
