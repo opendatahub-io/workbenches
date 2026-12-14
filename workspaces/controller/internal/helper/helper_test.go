@@ -241,7 +241,7 @@ var _ = Describe("CopyRoleBindingFields", func() {
 
 	It("should replace labels which are only on the target", func() {
 		// unlike a ServiceAccount, the controller fully owns a RoleBinding it created,
-		// so its metadata is replaced rather than merged
+		// so its labels are replaced rather than merged
 		desired := newRoleBinding(
 			map[string]string{"workspaces.kubeflow.org/workspace-name": "my-workspace"},
 			"kubeflow-edit",
@@ -259,6 +259,17 @@ var _ = Describe("CopyRoleBindingFields", func() {
 		Expect(CopyRoleBindingFields(desired, target)).To(BeTrue())
 		Expect(target.Labels).NotTo(HaveKey("my-label"))
 		Expect(target.Labels).To(HaveKeyWithValue("workspaces.kubeflow.org/workspace-name", "my-workspace"))
+	})
+
+	It("should update desired annotations and preserve annotations added by other actors", func() {
+		desired := newRoleBinding(nil, "kubeflow-edit")
+		target := newRoleBinding(nil, "kubeflow-edit")
+		desired.Annotations = map[string]string{"managed": "new"}
+		target.Annotations = map[string]string{"managed": "old", "external": "keep"}
+
+		Expect(CopyRoleBindingFields(desired, target)).To(BeTrue())
+		Expect(target.Annotations).To(Equal(map[string]string{"managed": "new", "external": "keep"}))
+		Expect(CopyRoleBindingFields(desired, target)).To(BeFalse())
 	})
 
 	It("should copy the desired subjects", func() {

@@ -28,4 +28,5 @@ type EnvConfig struct {
 	KubeGatewayNamespace string
 	ControllerNamespace  string
 	KubeRbacProxyImage   string
+	WatchWarningEvents   bool
 }
