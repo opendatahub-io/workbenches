@@ -1,2 +1,7 @@
 labels:
   - area/ci
+approvers:
+  - workbenches-approvers
+reviewers:
+  - workbenches-approvers
+  - workbenches-reviewers

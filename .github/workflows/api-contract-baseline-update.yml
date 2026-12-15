@@ -1,0 +1,82 @@
+name: API contract baseline update
+
+# On a new release tag, propose updating the API contract baseline (the
+# descriptor's spec.baseline.refs and every baseline-refs in api-contract.yml)
+# to the release tag's commit. Opens a pull request; nothing is pushed to main
+# without review.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-baseline:
+    name: Open baseline update PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve baseline SHAs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin "+refs/heads/main:refs/remotes/origin/main"
+          if [ -n "${{ github.event.ref_name }}" ]; then
+            TAG="${{ github.event.ref_name }}"
+          else
+            TAG="$(git tag -l 'v*' --sort=-v:refname | head -1)"
+          fi
+          [ -n "$TAG" ] || { echo "No release tag found; nothing to do"; exit 0; }
+          NEW_SHA="$(git rev-parse "$TAG^{}")"
+          [[ "$NEW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid SHA for $TAG: $NEW_SHA" >&2; exit 2; }
+          OLD_SHA="$(sed -n 's/.*refs: \["\([0-9a-f]\{40\}\)".*/\1/p' .rhoai/contracts.yaml)"
+          [ -n "$OLD_SHA" ] || { echo "Could not read current baseline from .rhoai/contracts.yaml" >&2; exit 2; }
+          {
+            echo "tag=$TAG"
+            echo "new_sha=$NEW_SHA"
+            echo "old_sha=$OLD_SHA"
+          } >> "$GITHUB_OUTPUT"
+          [ "$NEW_SHA" = "$OLD_SHA" ] && { echo "Baseline already at $TAG; nothing to do"; } || true
+        id: resolve
+
+      - name: Update baseline refs
+        if: steps.resolve.outputs.new_sha != steps.resolve.outputs.old_sha
+        run: |
+          set -euo pipefail
+          sed -i "s/${{ steps.resolve.outputs.old_sha }}/${{ steps.resolve.outputs.new_sha }}/g" \
+            .rhoai/contracts.yaml .github/workflows/api-contract.yml
+          git diff -- .rhoai/contracts.yaml .github/workflows/api-contract.yml
+
+      - name: Open pull request
+        if: steps.resolve.outputs.new_sha != steps.resolve.outputs.old_sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: "api-contract-baseline/${{ steps.resolve.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add .rhoai/contracts.yaml .github/workflows/api-contract.yml
+          git commit -m "ci: update API contract baseline to ${{ steps.resolve.outputs.tag }}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "$BRANCH"
+          gh pr create \
+            --repo "${{ github.repository }}" \
+            --base main \
+            --head "$BRANCH" \
+            --title "ci: update API contract baseline to ${{ steps.resolve.outputs.tag }}" \
+            --body "Updates the API contract baseline (\`.rhoai/contracts.yaml\` and \`api-contract.yml\`) from \`${{ steps.resolve.outputs.old_sha }}\` to the \`${{ steps.resolve.outputs.tag }}\` release tag commit \`${{ steps.resolve.outputs.new_sha }}\`.
+
+          Baseline changes need an approver's review (see the OWNERS rules for \`.rhoai/\`)." || \
+            echo "PR already exists or could not be created"

@@ -1,0 +1,23 @@
+apiVersion: contracts.rhoai.io/v1alpha1
+kind: ContractSet
+metadata:
+  name: workspaces
+spec:
+  # Repository default: 9765040bee0ccd31b2c961eec8c967ae751240ab — the SHA
+  # origin/main resolved to on 2026-12-08. The v2.0.2 tag predates the v2 API
+  # rework (dev preview), so the API on main today is the compatibility promise.
+  # Updated automatically on new release tags by
+  # .github/workflows/api-contract-baseline-update.yml.
+  baseline:
+    refs: ["9765040bee0ccd31b2c961eec8c967ae751240ab"]
+  contracts:
+    - id: workspaces-backend-v1
+      type: openapi
+      declaredArtifact: workspaces/backend/openapi/swagger.json
+      matchPath: "^/api/v1(/|$)"
+      generator:
+        adapter: openapi.static
+        source: workspaces/backend/openapi/swagger.json
+      policy:
+        oasdiffVersion: "1.33.0"
+        yqVersion: "4.45.1"
