@@ -1,0 +1,236 @@
+# Detects drift between this fork and upstream kubeflow/notebooks.
+#
+# Workbenches is a long-lived fork. Merge cost grows with the size of the
+# divergence, so a sync left unattended becomes exponentially harder to land.
+# This job performs a throwaway trial merge every week and reports what a real
+# sync would cost today, turning a quarterly surprise into a weekly signal.
+#
+# It also reports the merge base. Past syncs merged release tags and replayed
+# copies of upstream commits, which left the merge base frozen for months
+# without any visible symptom (see FORK.md). A merge base that stops advancing
+# after a sync means the lineage has broken again.
+#
+# Advisory only: scheduled, never run on pull requests, and never blocking.
+name: Upstream Drift Detection
+
+on:
+  schedule:
+    # Mondays 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+# All runs reconcile the same tracking issue, so they must not overlap: two
+# concurrent lookups can both miss it and each create a duplicate. The ref is
+# deliberately not part of the group key.
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/kubeflow/notebooks.git
+  UPSTREAM_BRANCH: notebooks-v2
+  ISSUE_TITLE: "Upstream drift: kubeflow/notebooks notebooks-v2"
+
+jobs:
+  drift:
+    name: Trial merge against upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # Pinned: a workflow_dispatch can select any branch, but the tracking
+          # issue always describes a merge into main. Measuring a different ref
+          # would reconcile that issue against the wrong target.
+          ref: main
+
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git remote add upstream "${UPSTREAM_REPO}"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          git config user.email "drift-canary@localhost"
+          git config user.name "Upstream Drift Canary"
+
+      - name: Measure drift
+        id: measure
+        run: |
+          set -euo pipefail
+          UPSTREAM="upstream/${UPSTREAM_BRANCH}"
+
+          MERGE_BASE="$(git merge-base HEAD "${UPSTREAM}")"
+          MERGE_BASE_SHORT="$(git rev-parse --short "${MERGE_BASE}")"
+          # Both values read the committer timestamp. Mixing %ad with %ct
+          # reports a date and an age that disagree whenever a commit was
+          # rebased or cherry-picked upstream.
+          MERGE_BASE_DATE="$(git log -1 --format=%cd --date=short "${MERGE_BASE}")"
+          MERGE_BASE_AGE_DAYS=$(( ( $(date +%s) - $(git log -1 --format=%ct "${MERGE_BASE}") ) / 86400 ))
+          BEHIND="$(git rev-list --count HEAD.."${UPSTREAM}")"
+
+          # Throwaway trial merge. Never committed, never pushed.
+          git checkout -q -b drift-canary-trial
+          CONFLICTS=0
+          if ! git merge --no-commit --no-ff "${UPSTREAM}" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=U > conflicts.txt || true
+            CONFLICTS="$(wc -l < conflicts.txt | tr -d ' ')"
+            # A nonzero merge exit with no unmerged paths is not a conflict --
+            # it is a failed merge (I/O error, resource limit). Reporting that
+            # as conflicts=0 would close a legitimate tracking issue, so fail
+            # the measurement instead.
+            if [ "${CONFLICTS}" -eq 0 ]; then
+              echo "::error::git merge failed but produced no unmerged paths; treating as a measurement failure"
+              git merge --abort 2>/dev/null || true
+              exit 1
+            fi
+          fi
+          git merge --abort 2>/dev/null || true
+          touch conflicts.txt
+
+          {
+            echo "merge_base=${MERGE_BASE_SHORT}"
+            echo "merge_base_date=${MERGE_BASE_DATE}"
+            echo "merge_base_age_days=${MERGE_BASE_AGE_DAYS}"
+            echo "behind=${BEHIND}"
+            echo "conflicts=${CONFLICTS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Write job summary
+        # Runs even when measurement failed, so a failed run still explains
+        # itself rather than producing an empty summary.
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.measure.outcome }}" != "success" ]; then
+            {
+              echo "## Upstream drift"
+              echo
+              echo "Measurement failed — drift was **not** assessed this run."
+              echo "See the \`Measure drift\` step log. The tracking issue was left untouched."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          {
+            echo "## Upstream drift"
+            echo
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Upstream ref | \`kubeflow/notebooks@${UPSTREAM_BRANCH}\` |"
+            echo "| Merge base | \`${{ steps.measure.outputs.merge_base }}\` (${{ steps.measure.outputs.merge_base_date }}, ${{ steps.measure.outputs.merge_base_age_days }} days old) |"
+            echo "| Commits behind | ${{ steps.measure.outputs.behind }} |"
+            echo "| Conflicted files in trial merge | ${{ steps.measure.outputs.conflicts }} |"
+            echo
+            if [ "${{ steps.measure.outputs.conflicts }}" -gt 0 ]; then
+              echo "### Conflicted files"
+              echo
+              echo '```'
+              cat conflicts.txt
+              echo '```'
+            else
+              echo "No conflicts. A sync to upstream HEAD would merge cleanly today."
+            fi
+            echo
+            echo "> The merge base should advance after every sync. If it stops moving"
+            echo "> while syncs keep landing, the lineage has broken again — see FORK.md."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Open or update tracking issue
+        # Only reconcile the issue from a measurement we trust.
+        if: steps.measure.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const title = process.env.ISSUE_TITLE;
+            const conflicts = Number('${{ steps.measure.outputs.conflicts }}');
+            const behind = '${{ steps.measure.outputs.behind }}';
+            const mergeBase = '${{ steps.measure.outputs.merge_base }}';
+            const mergeBaseDate = '${{ steps.measure.outputs.merge_base_date }}';
+            const mergeBaseAge = '${{ steps.measure.outputs.merge_base_age_days }}';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            let files = '';
+            try {
+              files = fs.readFileSync('conflicts.txt', 'utf8').trim();
+            } catch (e) {
+              files = '';
+            }
+
+            // Paginate: per_page caps at 100, and the tracking issue falls off
+            // the first page once enough newer issues or PRs are open. Missing
+            // it would create a duplicate, or fail to close it on a clean run.
+            const all = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const existing = all.find(i => i.title === title && !i.pull_request);
+
+            if (conflicts === 0) {
+              if (existing) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body: `Upstream now merges cleanly (${behind} commits behind, 0 conflicts). Closing.\n\n[Run](${runUrl})`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  state: 'closed',
+                });
+              }
+              core.info('No conflicts; nothing to report.');
+              return;
+            }
+
+            const body = [
+              `A trial merge of \`kubeflow/notebooks@${process.env.UPSTREAM_BRANCH}\` into \`main\` currently conflicts.`,
+              '',
+              '| Metric | Value |',
+              '| --- | --- |',
+              `| Merge base | \`${mergeBase}\` (${mergeBaseDate}, ${mergeBaseAge} days old) |`,
+              `| Commits behind | ${behind} |`,
+              `| Conflicted files | ${conflicts} |`,
+              '',
+              '<details><summary>Conflicted files</summary>',
+              '',
+              '```',
+              files,
+              '```',
+              '',
+              '</details>',
+              '',
+              'This is advisory. Merge cost grows with divergence, so the cheapest time',
+              'to sync is now rather than at the next release.',
+              '',
+              'If the merge base above has not advanced since the last sync landed, the',
+              'lineage has broken again — see `FORK.md` for how syncing is supposed to work.',
+              '',
+              `[Run](${runUrl}) · updated automatically every Monday`,
+            ].join('\n');
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+              core.info(`Updated issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+              core.info(`Created issue #${created.data.number}`);
+            }
