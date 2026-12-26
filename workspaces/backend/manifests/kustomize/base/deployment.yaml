@@ -21,15 +21,22 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 30
+      volumes:
+      - name: tmp
+        emptyDir: {}
       containers:
       - name: workspaces-backend
         image: workspaces-backend
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop:
             - "ALL"
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
         ports:
         - name: http-api
           containerPort: 4000

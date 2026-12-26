@@ -2,6 +2,11 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: workspaces-manager-rolebinding
+  annotations:
+    # Expected: manager creates Workspace StatefulSets (apps/statefulsets create).
+    # Re-arm: delete this annotation if create is removed from workspaces-manager-role
+    # or the check is replaced with a narrower custom rule.
+    ignore-check.kube-linter.io/access-to-create-pods: "workspaces-controller creates StatefulSets for Workspace CRs"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
