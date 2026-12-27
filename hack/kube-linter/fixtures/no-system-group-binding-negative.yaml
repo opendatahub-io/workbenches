@@ -1,0 +1,21 @@
+# no-system-group-binding negative control: must stay SILENT for that check.
+# ServiceAccount subject (with namespace) is not a system group.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker
+  namespace: team-a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ok-sa-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+- kind: ServiceAccount
+  name: worker
+  namespace: team-a

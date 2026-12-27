@@ -15,20 +15,28 @@ spec:
     metadata:
       labels: {}
     spec:
+      serviceAccountName: workspaces-frontend
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 30
+      volumes:
+      - name: tmp
+        emptyDir: {}
       containers:
       - name: workspaces-frontend
         image: workspaces-frontend
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop:
             - "ALL"
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
         ports:
         - name: http-ui
           containerPort: 8080

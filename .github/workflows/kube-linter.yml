@@ -1,0 +1,86 @@
+# Profile matrix is generated from hack/lint-manifests.mk at run time
+# (`make -s print-lint-profiles`). Adding a profile touches only the registry.
+# Default branch from origin/HEAD: main.
+# No Helm chart inflation in these roots; workflow does not provision Helm.
+name: kube-linter
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profiles:
+    # Discover lint profiles from the registry so CI cannot drift from it.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.profiles.outputs.matrix }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Discover lint profiles
+        id: profiles
+        run: |
+          profiles="$(make -s print-lint-profiles)"
+          if [ -z "$profiles" ]; then
+            echo 'no lint profiles in the registry' >&2
+            exit 1
+          fi
+          printf 'matrix=%s\n' "$(printf '%s\n' "$profiles" \
+            | jq -Rsc 'split("\n") | map(select(length > 0)) | {profile: .}')" \
+            >> "$GITHUB_OUTPUT"
+  kube-linter:
+    needs: profiles
+    # Job name pinned to profile for branch-protection required checks.
+    name: kube-linter (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.profiles.outputs.matrix) }}
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Findings fail CI (fail closed). Per-profile advisory overrides live
+      # only in hack/lint-manifests.mk when explicitly added.
+      KUBE_LINTER_FAIL_ON_FINDINGS: 'true'
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # actions/setup-go v6.0.0. No root go.mod — use fallback from controller
+      # go.mod (1.26.5). Engine pins GOTOOLCHAIN=auto on go run.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: hashFiles('go.mod') != ''
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: hashFiles('go.mod') == ''
+        with:
+          go-version: '1.26.5'
+      - name: Lint manifests
+        id: lint
+        env:
+          KUBE_LINTER_SARIF_DIR: ${{ runner.temp }}/kube-linter
+          LINT_PROFILE: ${{ matrix.profile }}
+        run: |
+          [[ "$LINT_PROFILE" =~ ^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$ ]] || {
+            echo "invalid profile name: $LINT_PROFILE" >&2
+            exit 1
+          }
+          make "lint-manifests/$LINT_PROFILE"
+      - name: Upload kube-linter SARIF
+        if: ${{ !cancelled() && steps.lint.outputs.sarif-ready == 'true'
+          && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/kube-linter

@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: kubeflow-workspaces
 
 resources:
+- service_account.yaml
 - deployment.yaml
 - service.yaml
 
